@@ -1,5 +1,5 @@
 import { execSync, spawnSync } from "node:child_process";
-import { readdir, stat, readFile, mkdir, unlink, copyFile, access, constants } from "node:fs/promises";
+import { readdir, stat, readFile, writeFile, mkdir, unlink, copyFile, access, constants } from "node:fs/promises";
 import { join, dirname, extname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { existsSync, unlinkSync, readFileSync, lstatSync } from "node:fs";
@@ -333,17 +333,32 @@ async function processImageFile(
 
     // Loaded on demand: sharp is a large native module most commands never need.
     const { default: sharp } = await import("sharp");
-    const source = sharp(file);
+    // Encoded the way Ghost's own image-transform does it (Ghost 6, sharp
+    // 0.35): sharp's default quality for each format, mozjpeg for JPEG, and
+    // animation kept only for formats that support it (WebP here).
+    const still = sharp(file);
+    const animated = sharp(file, { animated: true });
+    const originalBytes = (await stat(file)).size;
     const jobs: Promise<unknown>[] = [];
 
     for (const out of imageOutputPaths(targetPath, ext, imageSizes)) {
         const targets = [out.original, out.webp, out.avif].filter((t): t is string => t !== null);
         if (!force && await checkFileUptodate(file, targets)) continue;
 
-        const resized = () => source.clone().rotate().resize({ width: out.width, withoutEnlargement: true });
-        jobs.push(resized()[format]().toFile(out.original));
-        if (out.webp) jobs.push(resized().webp({ quality: 80 }).toFile(out.webp));
-        if (out.avif) jobs.push(resized().avif({ quality: 80 }).toFile(out.avif));
+        const resized = (src: typeof still) =>
+            src.clone().rotate().resize({ width: out.width, withoutEnlargement: true });
+
+        // Same format as the source: like Ghost, keep the original bytes when
+        // re-encoding doesn't make the file smaller.
+        jobs.push((async () => {
+            const pipeline = resized(format === "webp" ? animated : still);
+            const encoded = format === "jpeg" ? pipeline.jpeg({ mozjpeg: true }) : pipeline.toFormat(format);
+            const buffer = await encoded.toBuffer();
+            if (buffer.length < originalBytes) await writeFile(out.original, buffer);
+            else await copyFile(file, out.original);
+        })());
+        if (out.webp) jobs.push(resized(animated).toFormat("webp").toFile(out.webp));
+        if (out.avif) jobs.push(resized(still).toFormat("avif").toFile(out.avif));
     }
 
     await Promise.all(jobs);

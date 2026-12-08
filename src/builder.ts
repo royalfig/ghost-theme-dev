@@ -1,7 +1,7 @@
 import * as esbuild from "esbuild";
 import chalk from "chalk";
 import { readFile, writeFile } from "node:fs/promises";
-import { readdirSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { transform, browserslistToTargets } from "lightningcss";
 import browserslist from "browserslist";
@@ -220,11 +220,42 @@ export async function inlineCritical(
   }
 }
 
+/**
+ * On `gtb dev` exit: strips this server's live-reload client and the dev-only
+ * critical-CSS labels from default.hbs, leaving what `gtb build` would write,
+ * so Ghost doesn't keep serving a page that looks for a dev server that's gone.
+ *
+ * Synchronous on purpose. It runs in signal handlers: it must finish before a
+ * repeated signal (npm and `timeout` forward one on top of the terminal's)
+ * can be handled, and must not queue behind image jobs on libuv's thread pool.
+ *
+ * Only this port's client is removed: another `gtb dev` may own the file now.
+ * Returns whether default.hbs changed.
+ */
+export function removeDevClient(port: number, outputPath = "default.hbs"): boolean {
+  let current: string;
+  try {
+    current = readFileSync(outputPath, "utf8");
+  } catch {
+    return false;
+  }
+  const client = `${clientScript(port)}\n`;
+  if (!current.includes(client)) return false;
+
+  const cleaned = current
+    .replace(client, () => "")
+    .replace(new RegExp(`<style ${CRITICAL_ATTR}="[^"]*">`, "g"), "<style>");
+  writeFileSync(outputPath, cleaned);
+  return true;
+}
+
+/** Returns problems, and the final size of each file Lightning CSS wrote. */
 async function postProcessCSS(
   cssFiles: string[],
   isWatch: boolean,
-): Promise<BuildProblem[]> {
+): Promise<{ problems: BuildProblem[]; sizes: Map<string, number> }> {
   const problems: BuildProblem[] = [];
+  const sizes = new Map<string, number>();
   await Promise.all(
     cssFiles.map(async (file) => {
       try {
@@ -242,6 +273,7 @@ async function postProcessCSS(
         });
 
         let output = Buffer.from(result.code);
+        sizes.set(file, output.length);
         if (result.map) {
           await writeFile(file + ".map", Buffer.from(result.map));
           output = Buffer.concat([
@@ -261,7 +293,7 @@ async function postProcessCSS(
       }
     }),
   );
-  return problems;
+  return { problems, sizes };
 }
 
 async function toProblems(
@@ -295,15 +327,23 @@ async function problemsFromFailure(error: unknown): Promise<{ errors: BuildProbl
   return { errors: [{ text: msg, pretty: msg }], warnings: [] };
 }
 
-function buildOptions(isWatch: boolean, config?: GtbConfig): esbuild.BuildOptions {
+const isCssEntry = (entry: string) => entry.endsWith(".css");
+
+/**
+ * esbuild bundles both JS and CSS, but only minifies and lowers JS. CSS is
+ * minified and lowered afterwards by Lightning CSS (postProcessCSS): esbuild's
+ * CSS minifier rewrites some calc() expressions incorrectly, e.g.
+ * `calc(sin(x) * -.5px)` becomes `calc(sin(x) / -2px)`, an invalid value.
+ */
+function buildOptions(isWatch: boolean, kind: "js" | "css", config?: GtbConfig): esbuild.BuildOptions {
   return {
     bundle: true,
     outbase: "src",
     outdir: "assets/built",
-    minify: !isWatch,
+    minify: kind === "js" && !isWatch,
     sourcemap: true,
     metafile: true,
-    target: getTargets().js,
+    target: kind === "js" ? getTargets().js : "esnext",
     external: EXTERNAL_ASSETS,
     // Problems are returned and printed by gtb, after the screen is redrawn.
     logLevel: "silent",
@@ -333,10 +373,13 @@ async function runBuilds(
   isWatch: boolean,
   config?: GtbConfig,
 ): Promise<PromiseSettledResult<esbuild.BuildResult>[]> {
-  const options = buildOptions(isWatch, config);
-
   if (!isWatch) {
-    return Promise.allSettled([esbuild.build({ ...options, entryPoints })]);
+    const css = entryPoints.filter(isCssEntry);
+    const js = entryPoints.filter((e) => !isCssEntry(e));
+    return Promise.allSettled([
+      ...(js.length ? [esbuild.build({ ...buildOptions(false, "js", config), entryPoints: js })] : []),
+      ...(css.length ? [esbuild.build({ ...buildOptions(false, "css", config), entryPoints: css })] : []),
+    ]);
   }
 
   // Each entry builds on its own so one broken file can't hold back the rest.
@@ -344,6 +387,7 @@ async function runBuilds(
     entryPoints.map(async (entry) => {
       let ctx = contexts.get(entry);
       if (!ctx) {
+        const options = buildOptions(true, isCssEntry(entry) ? "css" : "js", config);
         ctx = await esbuild.context({ ...options, entryPoints: [entry] });
         contexts.set(entry, ctx);
       }
@@ -401,7 +445,13 @@ export async function writeAssets(
   }
 
   if (cssFiles.length > 0) {
-    errors.push(...(await postProcessCSS(cssFiles, isWatch)));
+    const { problems, sizes } = await postProcessCSS(cssFiles, isWatch);
+    errors.push(...problems);
+    // esbuild's sizes are pre-Lightning CSS; report what was actually written.
+    for (const r of results) {
+      const bytes = sizes.get(r.file);
+      if (bytes !== undefined) r.value = formatBytes(bytes);
+    }
   }
 
   if (errors.length > 0) {

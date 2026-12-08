@@ -178,6 +178,8 @@ describe("CLI Commands", () => {
       expect(stylelint.rules["no-descending-specificity"]).toBeNull();
       const vscode = JSON.parse(written.get(".vscode/settings.json")!);
       expect(vscode["editor.codeActionsOnSave"]).toHaveProperty("source.fixAll.stylelint");
+      // Generated files stay out of search, so results point at sources.
+      for (const p of ["assets/built", "default.hbs", "dist"]) expect(vscode["search.exclude"][p]).toBe(true);
       expect(JSON.parse(written.get(".vscode/extensions.json")!).recommendations).toContain("stylelint.vscode-stylelint");
     });
 

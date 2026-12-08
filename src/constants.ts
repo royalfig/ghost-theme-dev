@@ -660,6 +660,12 @@ export const VSCODE_EXTENSIONS_CONTENT = `{
 
 // Sorts CSS properties (and applies other Stylelint fixes) on save.
 export const VSCODE_SETTINGS_CONTENT = `{
+  "search.exclude": {
+    "assets/built": true,
+    "default.hbs": true,
+    "dist": true,
+    "gtb-debug.log": true
+  },
   "css.validate": false,
   "stylelint.validate": ["css"],
   "editor.codeActionsOnSave": {
@@ -668,12 +674,22 @@ export const VSCODE_SETTINGS_CONTENT = `{
 }
 `;
 
+/**
+ * Paths esbuild leaves as-is instead of bundling. `/assets/*` covers any
+ * site-absolute theme URL (e.g. `url("/assets/built/img/x.webp")`), which
+ * only exists once Ghost serves the theme. The extensions cover relative
+ * references to images and fonts.
+ */
 export const EXTERNAL_ASSETS = [
+  "/assets/*",
   "*.png",
   "*.jpg",
   "*.jpeg",
   "*.svg",
   "*.gif",
+  "*.webp",
+  "*.avif",
+  "*.ico",
   "*.woff",
   "*.woff2",
   "*.ttf",

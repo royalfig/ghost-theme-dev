@@ -3,6 +3,7 @@ import {
   writeAssets,
   inlineCritical,
   readCriticalCss,
+  removeDevClient,
   tree,
   dependentsOf,
   disposeContexts,
@@ -19,6 +20,8 @@ vi.mock("esbuild", () => ({
 
 vi.mock("node:fs", () => ({
   readdirSync: vi.fn(),
+  readFileSync: vi.fn(),
+  writeFileSync: vi.fn(),
 }));
 
 vi.mock("node:fs/promises", () => ({
@@ -48,7 +51,7 @@ vi.mock("browserslist", () => ({
 
 import * as esbuild from "esbuild";
 import { readFile, writeFile } from "node:fs/promises";
-import { readdirSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { transform } from "lightningcss";
 
 const CSS_TAG = '<link rel="stylesheet" href="{{asset "built/css/critical/index.css"}}">';
@@ -68,6 +71,13 @@ function useFakeFs(initial: Record<string, string>, criticalDirs: Record<string,
   }) as any);
   vi.mocked(writeFile).mockImplementation((async (path: string, data: any) => {
     files[path] = Buffer.isBuffer(data) ? data.toString() : String(data);
+  }) as any);
+  vi.mocked(readFileSync).mockImplementation(((path: string) => {
+    if (!(path in files)) throw Object.assign(new Error(`ENOENT ${path}`), { code: "ENOENT" });
+    return files[path];
+  }) as any);
+  vi.mocked(writeFileSync).mockImplementation(((path: string, data: any) => {
+    files[path] = String(data);
   }) as any);
   vi.mocked(readdirSync).mockImplementation(((path: string) => {
     if (!(path in dirs)) throw new Error("ENOENT");
@@ -119,7 +129,7 @@ afterEach(() => {
 });
 
 describe("writeAssets (production)", () => {
-  it("builds all entries in one esbuild.build call and reports outputs", async () => {
+  it("builds JS entries in one esbuild.build call and reports outputs", async () => {
     useFakeFs({ "default-template.hbs": "<html><body></body></html>" });
     vi.mocked(esbuild.build).mockResolvedValue(
       metafile({
@@ -136,6 +146,22 @@ describe("writeAssets (production)", () => {
     expect(result.outputs).toEqual(["assets/built/js/index.js"]);
     expect(result.errors).toEqual([]);
     expect(result.time).toBeGreaterThan(0);
+  });
+
+  it("leaves CSS minifying and lowering to Lightning CSS", async () => {
+    useFakeFs({ "default-template.hbs": "<html><body></body></html>" });
+    vi.mocked(esbuild.build).mockResolvedValue(metafile({}));
+
+    await writeAssets(["src/js/index.ts", "src/css/index.css"], 0, false);
+
+    const calls = vi.mocked(esbuild.build).mock.calls.map(([o]) => o);
+    const js = calls.find((o) => (o.entryPoints as string[]).includes("src/js/index.ts"))!;
+    const css = calls.find((o) => (o.entryPoints as string[]).includes("src/css/index.css"))!;
+    expect(js).toMatchObject({ minify: true });
+    expect(js.target).not.toBe("esnext");
+    // esbuild's CSS minifier turns calc(x * -.5px) into calc(x / -2px).
+    expect(css).toMatchObject({ minify: false, target: "esnext" });
+    expect(css.entryPoints).not.toContain("src/js/index.ts");
   });
 
   it("inlines critical CSS and JS into default.hbs without the dev client", async () => {
@@ -384,6 +410,43 @@ describe("inlineCritical", () => {
     vi.mocked(writeFile).mockRejectedValue(new Error("Write failed"));
 
     await expect(inlineCritical()).resolves.toBe(false);
+  });
+});
+
+describe("removeDevClient", () => {
+  const template = `<head>${CSS_TAG}</head><body></body>`;
+  const critical = { "assets/built/css/critical/index.css": "/* critical */" };
+
+  it("leaves exactly what a production render writes", async () => {
+    useFakeFs({ "default-template.hbs": template, ...critical });
+    await inlineCritical();
+    const production = files["default.hbs"];
+
+    await inlineCritical("assets/built", "default-template.hbs", 3001);
+    expect(files["default.hbs"]).toContain(CLIENT_MARKER);
+    expect(files["default.hbs"]).toContain("data-gtb-critical");
+
+    expect(removeDevClient(3001)).toBe(true);
+    expect(files["default.hbs"]).toBe(production);
+  });
+
+  it("leaves another dev server's client alone", async () => {
+    useFakeFs({ "default-template.hbs": template, ...critical });
+    await inlineCritical("assets/built", "default-template.hbs", 3000);
+    const owned = files["default.hbs"];
+
+    expect(removeDevClient(3001)).toBe(false);
+    expect(removeDevClient(300)).toBe(false);
+    expect(files["default.hbs"]).toBe(owned);
+  });
+
+  it("does nothing without default.hbs or a client", () => {
+    useFakeFs({});
+    expect(removeDevClient(3000)).toBe(false);
+
+    useFakeFs({ "default.hbs": template });
+    expect(removeDevClient(3000)).toBe(false);
+    expect(writeFileSync).not.toHaveBeenCalled();
   });
 });
 

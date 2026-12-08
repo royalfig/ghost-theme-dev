@@ -40,7 +40,7 @@ import {
 } from "../utils.js";
 import { execSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, lstatSync } from "node:fs";
-import { readFile, readdir, stat, copyFile, unlink } from "node:fs/promises";
+import { readFile, writeFile, readdir, stat, copyFile, unlink } from "node:fs/promises";
 import sharp from "sharp";
 
 describe("formatBytes", () => {
@@ -393,21 +393,22 @@ describe("findFilesRecursively", () => {
   });
 });
 
-function setupSharpMock() {
-  const toFileMock = { toFile: vi.fn().mockResolvedValue(undefined) };
+/** sharp chain: sharp(file).clone().rotate().resize() → jpeg()/toFormat() → toFile()/toBuffer(). */
+function setupSharpMock(encodedBytes = 10) {
+  const toFileMock = {
+    toFile: vi.fn().mockResolvedValue(undefined),
+    toBuffer: vi.fn().mockResolvedValue(Buffer.alloc(encodedBytes)),
+  };
   const resizeMock = {
-    webp: vi.fn().mockReturnValue(toFileMock),
-    avif: vi.fn().mockReturnValue(toFileMock),
     jpeg: vi.fn().mockReturnValue(toFileMock),
-    jpg: vi.fn().mockReturnValue(toFileMock),
-    png: vi.fn().mockReturnValue(toFileMock),
+    toFormat: vi.fn().mockReturnValue(toFileMock),
   };
   const mockSharp: any = {
     rotate: vi.fn().mockReturnValue({ resize: vi.fn().mockReturnValue(resizeMock) }),
   };
   mockSharp.clone = vi.fn().mockReturnValue(mockSharp);
   (sharp as any).mockImplementation(() => mockSharp);
-  return { toFileMock, mockSharp };
+  return { toFileMock, mockSharp, resizeMock };
 }
 
 describe("optimizeImages", () => {
@@ -449,16 +450,42 @@ describe("optimizeImages", () => {
     });
 
     vi.mocked(readdir).mockResolvedValue(["image.jpg"] as any);
-    vi.mocked(stat).mockResolvedValue({ isDirectory: () => false } as any);
+    vi.mocked(stat).mockResolvedValue({ isDirectory: () => false, size: 1000 } as any);
     vi.mocked(existsSync).mockReturnValue(true);
     vi.mocked(readFileSync).mockReturnValue(pkgContent);
 
-    const { toFileMock } = setupSharpMock();
+    const { toFileMock, resizeMock } = setupSharpMock();
 
     await optimizeImages("/test/path");
 
     expect(readdir).toHaveBeenCalledWith("/test/path/src/img");
-    expect(toFileMock.toFile).toHaveBeenCalledTimes(6);
+    // Per width: one webp + one avif file, and the re-encoded original.
+    expect(toFileMock.toFile).toHaveBeenCalledTimes(4);
+    expect(writeFile).toHaveBeenCalledTimes(2);
+    // Same settings as Ghost's image-transform: sharp defaults, mozjpeg for JPEG.
+    expect(resizeMock.jpeg).toHaveBeenCalledWith({ mozjpeg: true });
+    expect(resizeMock.toFormat.mock.calls.map((c) => c.length === 1 && c[0])).toEqual(
+      expect.arrayContaining(["webp", "avif"]),
+    );
+    // Animation is read only for formats that keep it (WebP).
+    expect(sharp).toHaveBeenCalledWith(expect.stringContaining("image.jpg"), { animated: true });
+  });
+
+  it("keeps the original bytes when re-encoding doesn't make the file smaller", async () => {
+    vi.mocked(readdir).mockResolvedValue(["image.jpg"] as any);
+    vi.mocked(stat).mockResolvedValue({ isDirectory: () => false, size: 5 } as any);
+    vi.mocked(existsSync).mockReturnValue(true);
+    vi.mocked(readFileSync).mockReturnValue(JSON.stringify({ config: { image_sizes: { s: { width: 300 } } } }));
+
+    setupSharpMock(50);
+
+    await optimizeImages("/test/path", true);
+
+    expect(writeFile).not.toHaveBeenCalled();
+    expect(copyFile).toHaveBeenCalledWith(
+      expect.stringContaining("src/img/image.jpg"),
+      expect.stringContaining("assets/built/img/image-300.jpg"),
+    );
   });
 
   it("should skip already optimized files when force is false", async () => {
@@ -486,7 +513,7 @@ describe("optimizeImages", () => {
     });
 
     vi.mocked(readdir).mockResolvedValue(["image.jpg"] as any);
-    vi.mocked(stat).mockResolvedValue({ isDirectory: () => false } as any);
+    vi.mocked(stat).mockResolvedValue({ isDirectory: () => false, size: 1000 } as any);
     vi.mocked(existsSync).mockReturnValue(true);
     vi.mocked(readFileSync).mockReturnValue(pkgContent);
     vi.mocked(lstatSync).mockReturnValue({ mtimeMs: 1000 } as any);
@@ -496,7 +523,8 @@ describe("optimizeImages", () => {
     await optimizeImages("/test/path", true);
 
     expect(readdir).toHaveBeenCalledWith("/test/path/src/img");
-    expect(toFileMock.toFile).toHaveBeenCalledTimes(3);
+    expect(toFileMock.toFile).toHaveBeenCalledTimes(2);
+    expect(toFileMock.toBuffer).toHaveBeenCalledTimes(1);
   });
 });
 

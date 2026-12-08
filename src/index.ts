@@ -7,7 +7,7 @@ import { argv } from "node:process";
 import { getPortPromise } from "portfinder";
 import open from "open";
 import { findEntryPoints, loadConfig, optimizeImages, clearLogFile, isIgnoredPath } from "./utils.js";
-import { buildTheme, writeAssets } from "./builder.js";
+import { buildTheme, removeDevClient, writeAssets } from "./builder.js";
 import { initWs, printCompilationDetails } from "./server.js";
 import {
   makeSkeleton,
@@ -21,15 +21,32 @@ import {
   runDoctor,
 } from "./cli.js";
 
+/** Set once `gtb dev` has picked a port and may have written its client into default.hbs. */
+let devPort: number | null = null;
+let exiting = false;
+
+/** Leaves default.hbs without a dev client pointing at a server that no longer exists. */
+function exit(code: number): never {
+  if (!exiting) {
+    exiting = true;
+    if (devPort !== null) {
+      try {
+        removeDevClient(devPort);
+      } catch (error) {
+        console.error(chalk.red("✘  Couldn't remove the dev client from default.hbs:"), error);
+      }
+    }
+    clearLogFile();
+  }
+  process.exit(code);
+}
+
 async function init() {
   clearLogFile();
 
-  const handleExit = () => {
-    clearLogFile();
-    process.exit(0);
-  };
-  process.on("SIGINT", handleExit);
-  process.on("SIGTERM", handleExit);
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+    process.on(signal, () => exit(0));
+  }
 
   const config = await loadConfig();
   const command = argv[2];
@@ -135,6 +152,7 @@ async function init() {
   const entryPoints = [...jsEntryPoints, ...cssEntryPoints].map((p) => p.replace(/\\/g, "/"));
 
   const port = await getPortPromise({ port: 3000 });
+  devPort = port;
   const res = await writeAssets(entryPoints, port, true, config, {
     renderTemplate: true,
   });
@@ -166,5 +184,5 @@ init().catch((err) => {
   } else {
     console.error(err);
   }
-  process.exit(1);
+  exit(1);
 });
